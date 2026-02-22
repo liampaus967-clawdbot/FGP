@@ -16,18 +16,24 @@ logger = logging.getLogger(__name__)
 # Parameter codes
 PARAM_DISCHARGE = "00060"  # Discharge (cubic feet per second)
 PARAM_GAGE_HEIGHT = "00065"  # Gage height (feet)
+PARAM_TEMPERATURE = "00010"  # Water temperature (degrees Celsius)
 
 
-def fetch_current_conditions(site_ids: list[str], include_gage_height: bool = True) -> Optional[pd.DataFrame]:
+def fetch_current_conditions(
+    site_ids: list[str], 
+    include_gage_height: bool = True,
+    include_temperature: bool = True
+) -> Optional[pd.DataFrame]:
     """
     Fetch current instantaneous values for multiple sites.
 
     Args:
         site_ids: List of USGS site identifiers
         include_gage_height: Whether to also fetch gage height for flood determination
+        include_temperature: Whether to also fetch water temperature
 
     Returns:
-        DataFrame with current discharge and gage height values, or None if fetch fails.
+        DataFrame with current discharge, gage height, and temperature values, or None if fetch fails.
     """
     if not site_ids:
         return None
@@ -36,6 +42,8 @@ def fetch_current_conditions(site_ids: list[str], include_gage_height: bool = Tr
     params = [PARAM_DISCHARGE]
     if include_gage_height:
         params.append(PARAM_GAGE_HEIGHT)
+    if include_temperature:
+        params.append(PARAM_TEMPERATURE)
     param_str = ",".join(params)
 
     try:
@@ -66,21 +74,28 @@ def fetch_current_conditions(site_ids: list[str], include_gage_height: bool = Tr
         return None
 
 
-def fetch_state_current_conditions(state_code: str, include_gage_height: bool = True) -> Optional[pd.DataFrame]:
+def fetch_state_current_conditions(
+    state_code: str, 
+    include_gage_height: bool = True,
+    include_temperature: bool = True
+) -> Optional[pd.DataFrame]:
     """
     Fetch current instantaneous values for all sites in a state.
 
     Args:
         state_code: Two-letter state code (e.g., "VT")
         include_gage_height: Whether to also fetch gage height for flood determination
+        include_temperature: Whether to also fetch water temperature
 
     Returns:
-        DataFrame with current discharge and gage height values.
+        DataFrame with current discharge, gage height, and temperature values.
     """
     # Build parameter list
     params = [PARAM_DISCHARGE]
     if include_gage_height:
         params.append(PARAM_GAGE_HEIGHT)
+    if include_temperature:
+        params.append(PARAM_TEMPERATURE)
     param_str = ",".join(params)
 
     try:
@@ -131,6 +146,18 @@ def extract_latest_values(iv_df: pd.DataFrame) -> pd.DataFrame:
         latest["gage_height"] = latest[primary_gage_col]
     else:
         latest["gage_height"] = None
+
+    # Find the temperature column (00010, not quality codes)
+    temp_cols = [c for c in latest.columns if c == "00010" or (c.startswith("00010") and "cd" not in c.lower())]
+
+    if temp_cols:
+        primary_temp_col = "00010" if "00010" in temp_cols else temp_cols[0]
+        latest["temperature_c"] = latest[primary_temp_col]
+        # Convert Celsius to Fahrenheit
+        latest["temperature_f"] = latest["temperature_c"] * 9/5 + 32
+    else:
+        latest["temperature_c"] = None
+        latest["temperature_f"] = None
 
     # Filter out invalid discharge values (-999999 is USGS missing/ice code)
     # Keep rows where discharge is valid OR gage_height is valid (for flood monitoring)

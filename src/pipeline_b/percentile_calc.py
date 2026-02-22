@@ -15,7 +15,7 @@ from src.utils.config import config
 from src.utils.s3_client import S3Client
 from .reference_loader import load_reference_data, load_flood_thresholds
 from .live_fetcher import fetch_state_current_conditions, extract_latest_values
-from .trend_detector import detect_all_trends, TrendResult
+from .trend_detector import detect_all_trends, TrendResult, CombinedTrendResult
 
 logger = logging.getLogger(__name__)
 
@@ -162,21 +162,22 @@ def calculate_live_percentiles(
     reference_df: pd.DataFrame,
     flood_thresholds_df: Optional[pd.DataFrame] = None,
     month_day: Optional[str] = None,
-    trends: Optional[dict[str, TrendResult]] = None
+    trends: Optional[dict[str, CombinedTrendResult]] = None
 ) -> pd.DataFrame:
     """
     Calculate percentiles and status for current conditions.
 
     Args:
-        current_df: DataFrame with current values (site_no, discharge, gage_height columns)
+        current_df: DataFrame with current values (site_no, discharge, gage_height, temperature columns)
         reference_df: DataFrame with percentile reference statistics
         flood_thresholds_df: DataFrame with NWS flood thresholds (optional)
         month_day: Month-day string for comparison (e.g., '01-15'). Default: today.
-        trends: Dict mapping site_id to TrendResult (optional)
+        trends: Dict mapping site_id to CombinedTrendResult (optional)
 
     Returns:
         DataFrame with site_id, flow, gage_height, percentile, flow_status, drought_status,
-        flood_status, trend, trend_rate, hours_since_peak.
+        flood_status, trend, trend_rate, hours_since_peak, temperature_c, temperature_f,
+        temp_trend, temp_trend_rate.
     """
     if month_day is None:
         month_day = datetime.now().strftime("%m-%d")
@@ -197,6 +198,8 @@ def calculate_live_percentiles(
         site_id = row.get("site_no")
         current_flow = row.get("discharge")
         gage_height = row.get("gage_height")
+        temp_c = row.get("temperature_c")
+        temp_f = row.get("temperature_f")
 
         if site_id is None:
             continue
@@ -213,6 +216,10 @@ def calculate_live_percentiles(
             "trend": None,
             "trend_rate": None,
             "hours_since_peak": None,
+            "temperature_c": temp_c if pd.notna(temp_c) else None,
+            "temperature_f": temp_f if pd.notna(temp_f) else None,
+            "temp_trend": None,
+            "temp_trend_rate": None,
             "timestamp": datetime.utcnow().isoformat()
         }
 
@@ -222,6 +229,8 @@ def calculate_live_percentiles(
             result["trend"] = trend_result.trend
             result["trend_rate"] = trend_result.trend_rate
             result["hours_since_peak"] = trend_result.hours_since_peak
+            result["temp_trend"] = trend_result.temp_trend
+            result["temp_trend_rate"] = trend_result.temp_trend_rate
 
         # Calculate percentile if we have flow data
         if current_flow is not None and not pd.isna(current_flow):
@@ -287,6 +296,8 @@ def run_live_monitor(
     state_data = {}
     all_current_flows = {}
 
+    all_current_temps = {}
+    
     for state in states:
         logger.info(f"Fetching current conditions for state: {state}")
 
@@ -296,8 +307,8 @@ def run_live_monitor(
             logger.warning(f"No reference data for state {state}")
             continue
 
-        # Fetch current conditions (includes gage height)
-        current_df = fetch_state_current_conditions(state, include_gage_height=True)
+        # Fetch current conditions (includes gage height and temperature)
+        current_df = fetch_state_current_conditions(state, include_gage_height=True, include_temperature=True)
         if current_df is None:
             continue
 
@@ -310,17 +321,22 @@ def run_live_monitor(
             "latest_df": latest_df
         }
 
-        # Build dict of current flows for trend detection
+        # Build dicts of current flows and temps for trend detection
         for _, row in latest_df.iterrows():
             site_id = row.get("site_no")
-            discharge = row.get("discharge")
-            if site_id and discharge is not None and pd.notna(discharge):
-                all_current_flows[str(site_id)] = float(discharge)
+            if site_id:
+                discharge = row.get("discharge")
+                if discharge is not None and pd.notna(discharge):
+                    all_current_flows[str(site_id)] = float(discharge)
+                
+                temp_c = row.get("temperature_c")
+                if temp_c is not None and pd.notna(temp_c):
+                    all_current_temps[str(site_id)] = float(temp_c)
 
     # Detect trends for all sites at once (loads historical data from S3)
-    logger.info(f"Detecting trends for {len(all_current_flows)} sites")
+    logger.info(f"Detecting trends for {len(all_current_flows)} sites (flow), {len(all_current_temps)} sites (temp)")
     try:
-        trends = detect_all_trends(all_current_flows, hours=config.trend.window_hours)
+        trends = detect_all_trends(all_current_flows, all_current_temps, hours=config.trend.window_hours)
     except Exception as e:
         logger.warning(f"Trend detection failed, continuing without trends: {e}")
         trends = {}
@@ -352,5 +368,8 @@ def run_live_monitor(
     if upload_to_s3:
         s3_client = S3Client()
         s3_client.upload_live_output(combined)
+        
+        # Cleanup old snapshots (older than trend window)
+        s3_client.cleanup_old_snapshots(hours=config.trend.window_hours)
 
     return combined

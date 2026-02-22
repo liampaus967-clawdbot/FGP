@@ -143,6 +143,10 @@ class S3Client:
                         "trend": row.get("trend") if pd.notna(row.get("trend")) else None,
                         "trend_rate": round(row.get("trend_rate"), 2) if pd.notna(row.get("trend_rate")) else None,
                         "hours_since_peak": round(row.get("hours_since_peak"), 1) if pd.notna(row.get("hours_since_peak")) else None,
+                        "temperature_c": round(row.get("temperature_c"), 1) if pd.notna(row.get("temperature_c")) else None,
+                        "temperature_f": round(row.get("temperature_f"), 1) if pd.notna(row.get("temperature_f")) else None,
+                        "temp_trend": row.get("temp_trend") if pd.notna(row.get("temp_trend")) else None,
+                        "temp_trend_rate": round(row.get("temp_trend_rate"), 2) if pd.notna(row.get("temp_trend_rate")) else None,
                     }
                     # Include state if present
                     if "state" in row and pd.notna(row.get("state")):
@@ -344,3 +348,55 @@ class S3Client:
         except json.JSONDecodeError as e:
             logger.warning(f"Failed to parse snapshot {key}: {e}")
             return None
+
+    def cleanup_old_snapshots(self, hours: int = 48) -> int:
+        """
+        Delete historical snapshots older than the specified hours.
+
+        Args:
+            hours: Delete snapshots older than this many hours (default: 48)
+
+        Returns:
+            Number of snapshots deleted.
+        """
+        prefix = f"{config.s3.live_output_prefix}/history/"
+        cutoff_time = datetime.utcnow() - timedelta(hours=hours)
+        deleted_count = 0
+
+        try:
+            paginator = self.s3.get_paginator("list_objects_v2")
+            keys_to_delete = []
+
+            for page in paginator.paginate(Bucket=self.bucket, Prefix=prefix):
+                for obj in page.get("Contents", []):
+                    key = obj["Key"]
+                    filename = key.split("/")[-1]
+                    if not filename.endswith(".json"):
+                        continue
+
+                    try:
+                        timestamp_str = filename.replace(".json", "")
+                        timestamp = datetime.strptime(timestamp_str, "%Y-%m-%dT%H%M")
+
+                        if timestamp < cutoff_time:
+                            keys_to_delete.append({"Key": key})
+                    except ValueError:
+                        continue
+
+            # Delete in batches of 1000 (S3 limit)
+            if keys_to_delete:
+                for i in range(0, len(keys_to_delete), 1000):
+                    batch = keys_to_delete[i:i+1000]
+                    self.s3.delete_objects(
+                        Bucket=self.bucket,
+                        Delete={"Objects": batch}
+                    )
+                    deleted_count += len(batch)
+
+                logger.info(f"Deleted {deleted_count} snapshots older than {hours} hours")
+
+            return deleted_count
+
+        except ClientError as e:
+            logger.error(f"Failed to cleanup old snapshots: {e}")
+            return deleted_count
